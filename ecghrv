@@ -1,0 +1,659 @@
+!pip install flask dash wfdb numpy scipy matplotlib pandas scikit-learn pyngrok shap catboost tqdm biosppy peakutils
+import os
+import json
+import logging
+import sqlite3
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from matplotlib.backends.backend_pdf import PdfPages
+from scipy.signal import cheby1, filtfilt, find_peaks, welch, butter
+from sklearn.manifold import TSNE
+from sklearn.model_selection import train_test_split, GridSearchCV
+import wfdb
+from pyngrok import ngrok
+from dash import Dash, dcc, html, Input, Output, State, dash_table
+import plotly.express as px
+import plotly.graph_objects as go
+import threading
+import shap
+import base64
+import webbrowser
+import time
+from catboost import CatBoostRegressor
+from concurrent.futures import ThreadPoolExecutor
+from tqdm import tqdm
+from sklearn.feature_selection import RFE
+from sklearn.ensemble import RandomForestRegressor
+import biosppy  # Pan-Tompkins için eklenen kütüphane
+
+from google.colab import files
+
+uploaded = files.upload()
+
+for fname in uploaded:
+    with open(fname, 'wb') as f:
+        f.write(uploaded[fname])
+    print(f"{fname} başarıyla yüklendi!")
+
+# ----------------------------------------
+# 0) Configuration and Initialization
+# ----------------------------------------
+class ConfigManager:
+    def __init__(self, path="config.json"):
+        self.path = path
+        self.config = self._load_config()
+
+    def _load_config(self):
+        if os.path.exists(self.path):
+            with open(self.path, 'r') as f:
+                return json.load(f)
+        default = {
+            "base_path": os.getcwd(),
+            "fs": 400,
+            "order": 4,
+            "threshold_high_stress": 75,
+            "ngrok_auth_token": "",
+            "max_workers": 4,
+            "window_size": 90,
+            "port": 8050
+        }
+        with open(self.path, 'w') as f:
+            json.dump(default, f, indent=4)
+        return default
+
+    def get(self, key, default=None):
+        return self.config.get(key, default)
+
+cfg = ConfigManager()
+BASE_PATH = cfg.get("base_path")
+FS = cfg.get("fs")
+ORDER = cfg.get("order")
+TH_HIGH = cfg.get("threshold_high_stress")
+NGROK_TOKEN = cfg.get("ngrok_auth_token")
+MAX_WORKERS = cfg.get("max_workers")
+WINDOW_SIZE = cfg.get("window_size")
+PORT = cfg.get("port")
+
+# Logging setup
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s %(levelname)s %(message)s',
+    handlers=[logging.FileHandler("ekg_analysis.log"), logging.StreamHandler()]
+)
+logger = logging.getLogger()
+
+# ----------------------------------------
+# 1) Database Manager
+# ----------------------------------------
+class DatabaseManager:
+    def __init__(self, db_path=os.path.join(BASE_PATH, "ekg_analysis.db")):
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        self.conn = sqlite3.connect(db_path)
+        self.cursor = self.conn.cursor()
+        self._initialize_tables()
+
+    def _initialize_tables(self):
+        self.cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS analysis_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_id INTEGER,
+                sdnn REAL,
+                rmssd REAL,
+                pnn50 REAL,
+                lf_hf REAL,
+                total_power REAL,
+                stress_threshold REAL,
+                stress_ml REAL,
+                analysis_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                version TEXT
+            )
+            """
+        )
+        self.cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS analysis_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                version TEXT,
+                session_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                notes TEXT
+            )
+            """
+        )
+        self.conn.commit()
+
+    def save_results(self, rid, metrics, version):
+        self.cursor.execute(
+            "INSERT INTO analysis_results (record_id, sdnn, rmssd, pnn50, lf_hf, total_power, stress_threshold, stress_ml, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                rid,
+                metrics['sdnn'],
+                metrics['rmssd'],
+                metrics['pnn50'],
+                metrics['lf_hf'],
+                metrics['total_power'],
+                metrics['stress_threshold'],
+                metrics.get('stress_ml', None),
+                version
+            )
+        )
+        self.conn.commit()
+
+    def save_session(self, version, notes=""):
+        self.cursor.execute(
+            "INSERT INTO analysis_sessions (version, notes) VALUES (?, ?)", (version, notes)
+        )
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+# ----------------------------------------
+# 2) Signal Processing & HRV
+# ----------------------------------------
+class SignalProcessor:
+    def __init__(self, fs, order):
+        self.fs = fs
+        self.order = order
+
+    def filter_signal(self, signal):
+        nyq = 0.5 * self.fs
+        b, a = cheby1(self.order, 0.1, [0.5/nyq, 40/nyq], btype='band')
+        return filtfilt(b, a, signal)
+
+    def find_peaks(self, signal):
+        # Pan-Tompkins ile R-peak tespiti
+        out = biosppy.signals.ecg.ecg(signal=signal, sampling_rate=self.fs, show=False)
+        peaks = out['rpeaks']
+        return peaks
+
+class HRVAnalyzer:
+    def __init__(self, fs):
+        self.fs = fs
+
+    def calculate_metrics(self, peaks):
+        nn = np.diff(peaks) / self.fs * 1000
+        if len(nn) < 2:
+            return None
+        sdnn = np.std(nn)
+        rmssd = np.sqrt(np.mean(np.diff(nn)**2))
+        pnn50 = np.sum(np.abs(np.diff(nn)) > 50) / len(nn) * 100
+        interp, tfs = self.interpolate_nn(nn)
+        if interp is None:
+            return None
+        f, psd = welch(interp, fs=tfs, nperseg=len(interp)//2)
+        vlf = np.trapz(psd[(f>=0.003)&(f<0.04)], f[(f>=0.003)&(f<0.04)])
+        lf = np.trapz(psd[(f>=0.04)&(f<0.15)], f[(f>=0.04)&(f<0.15)])
+        hf = np.trapz(psd[(f>=0.15)&(f<0.4)], f[(f>=0.15)&(f<0.4)])
+        total = vlf + lf + hf
+        lf_hf = lf/hf if hf>0 else 0
+        return {'sdnn':sdnn,'rmssd':rmssd,'pnn50':pnn50,'lf_hf':lf_hf,'total_power':total}
+
+    def interpolate_nn(self, nn, target_fs=4):
+        if len(nn)<2:
+            return None, None
+        t = np.cumsum(nn)/1000
+        newt = np.linspace(0, t[-1], int(t[-1]*target_fs))
+        return np.interp(newt, t, nn), target_fs
+
+def calculate_stress_threshold(metrics):
+    s=0
+    s+=25 if metrics['sdnn']<50 else 15 if metrics['sdnn']<=100 else 5
+    s+=25 if metrics['rmssd']<15 else 15 if metrics['rmssd']<=30 else 5
+    s+=20 if metrics['pnn50']<10 else 10 if metrics['pnn50']<=20 else 5
+    s+=20 if metrics['lf_hf']>2 else 10 if metrics['lf_hf']>=0.5 else 5
+    s+=10 if metrics['total_power']<500 else 5 if metrics['total_power']<=1000 else 0
+    return min(s,100)
+
+# ----------------------------------------
+# 3) ML & SHAP
+# ----------------------------------------
+class StressPredictor:
+    def __init__(self):
+        self.selected_features = None
+        self.model = None
+        self.explainer = None
+
+    def train(self, records, optimize=False, n_features_to_select=3):
+        df = pd.DataFrame([{**rec} for rec in records.values()])
+        X = df[['sdnn', 'rmssd', 'pnn50', 'lf_hf', 'total_power']]
+        y = df['stress_threshold']
+
+        selector = RFE(estimator=RandomForestRegressor(random_state=42), n_features_to_select=n_features_to_select)
+        selector = selector.fit(X, y)
+
+        self.selected_features = list(X.columns[selector.support_])
+        print(f"Selected features by RFE: {self.selected_features}")
+
+        X_selected = X[self.selected_features]
+
+        X_train, X_test, y_train, y_test = train_test_split(X_selected, y, test_size=0.2, random_state=42)
+
+        if optimize:
+            gs = GridSearchCV(CatBoostRegressor(verbose=False, random_state=42),
+                              {'depth': [4, 6], 'learning_rate': [0.01, 0.1], 'iterations': [100, 200]}, cv=3)
+            gs.fit(X_train, y_train)
+            self.model = gs.best_estimator_
+        else:
+            self.model = CatBoostRegressor(verbose=False, random_state=42)
+            self.model.fit(X_train, y_train, eval_set=(X_test, y_test), early_stopping_rounds=10)
+
+        self.explainer = shap.Explainer(self.model)
+
+    def predict(self, records):
+        if not self.selected_features:
+            raise ValueError("Model not trained with selected features.")
+        X = pd.DataFrame([{f: rec[f] for f in self.selected_features} for rec in records.values()])
+        return self.model.predict(X)
+
+    def shap_images(self, records, record_id=None):
+        if not self.selected_features:
+            raise ValueError("Model not trained with selected features.")
+
+        assets_dir = os.path.join(BASE_PATH, 'assets')
+        os.makedirs(assets_dir, exist_ok=True)
+
+        X = pd.DataFrame([{f: rec[f] for f in self.selected_features} for rec in records.values()])
+        vals = self.explainer(X)
+
+        summary_p = os.path.join(assets_dir, 'shap_summary.png')
+        beeswarm_p = os.path.join(assets_dir, 'shap_beeswarm.png')
+
+        plt.figure()
+        shap.summary_plot(vals, X, show=False)
+        plt.savefig(summary_p, bbox_inches='tight')
+        plt.close()
+
+        plt.figure()
+        shap.plots.beeswarm(vals, show=False)
+        plt.savefig(beeswarm_p, bbox_inches='tight')
+        plt.close()
+
+        images = [summary_p, beeswarm_p]
+        if record_id is not None and record_id in records:
+            images.append(self.shap_force_plot_for_record(records, record_id))
+
+        return images
+
+    def shap_force_plot_for_record(self, records, record_id):
+        if not self.selected_features:
+            raise ValueError("Model not trained with selected features.")
+        if record_id not in records:
+            raise ValueError(f"Record ID {record_id} not found.")
+
+        X_record = pd.DataFrame([{f: records[record_id][f] for f in self.selected_features}])
+        shap_values = self.explainer(X_record)
+
+        assets_dir = os.path.join(BASE_PATH, 'assets')
+        os.makedirs(assets_dir, exist_ok=True)
+        force_plot_path = os.path.join(assets_dir, f'shap_force_{record_id}.png')
+
+        plt.figure(figsize=(10, 3))
+        shap.plots.force(shap_values[0], matplotlib=True, show=False)
+        plt.tight_layout()
+        plt.savefig(force_plot_path, bbox_inches='tight')
+        plt.close()
+
+        return force_plot_path
+
+# ----------------------------------------
+# 4) File Utilities
+# ----------------------------------------
+def normalize_file_names():
+    for fname in os.listdir(BASE_PATH):
+        if '_lr' in fname and '(' in fname:
+            new=fname.split('(')[0].strip()+os.path.splitext(fname)[1]
+            os.rename(os.path.join(BASE_PATH,fname),os.path.join(BASE_PATH,new))
+
+def validate_files():
+    ids=[]
+    for fname in os.listdir(BASE_PATH):
+        if fname.endswith('_lr.dat') and os.path.exists(os.path.join(BASE_PATH,fname[:-4]+'.hea')):
+            try: ids.append(int(fname.split('_')[0]))
+            except: pass
+    return sorted(ids)
+
+# ----------------------------------------
+# 5) Parallel Processing
+# ----------------------------------------
+def process_record(rid):
+    try:
+        rec=wfdb.rdrecord(os.path.join(BASE_PATH,f"{rid:05d}_lr"))
+        sig=rec.p_signal[:,0]
+    except Exception as e:
+        logger.error(f"Failed loading record {rid}: {e}"); return None
+    proc=SignalProcessor(FS,ORDER)
+    filt=proc.filter_signal(sig)
+    peaks=proc.find_peaks(filt)
+    analyzer=HRVAnalyzer(FS)
+    metrics=analyzer.calculate_metrics(peaks)
+    if metrics is None: return None
+    metrics['stress_threshold']=calculate_stress_threshold(metrics)
+    metrics['signal']=filt; metrics['peaks']=peaks
+    return rid,metrics
+
+def parallel_process(ids):
+    records={}
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        for res in tqdm(executor.map(process_record,ids),desc="Processing records",unit="rec"):
+            if res: rid,met=res; records[rid]=met
+    return records
+
+# ----------------------------------------
+# 6) t-SNE & PDF Report
+# ----------------------------------------
+def plot_tsne(records):
+    if not records:
+        fig=go.Figure(); fig.add_annotation(text="No data available.",x=0.5,y=0.5,showarrow=False,font=dict(size=18)); return fig,pd.DataFrame()
+    df=pd.DataFrame([{'rid':rid,**{k:v for k,v in мет.items() if k in ['sdnn','rmssd','pnn50','lf_hf','total_power']}} for rid,мет in records.items()])
+    if len(df) < 2:
+        fig=go.Figure(); fig.add_annotation(text="Need at least 2 records for t-SNE.",x=0.5,y=0.5,showarrow=False,font=dict(size=18)); return fig,df
+    per=min(5,len(df)-1) if len(df)>2 else 1
+    tsne_res=TSNE(n_components=2,perplexity=per,random_state=42).fit_transform(df.drop('rid',axis=1))
+    df['TSNE-1'],df['TSNE-2']=tsne_res[:,0],tsne_res[:,1]
+    fig=px.scatter(df,x='TSNE-1',y='TSNE-2',color='rid',title='t-SNE HRV Analysis')
+    return fig,df
+
+def generate_pdf(records,output="ekg_report.pdf"):
+    os.makedirs(os.path.dirname(output) if os.path.dirname(output) else '.',exist_ok=True)
+    with PdfPages(output) as pdf:
+        fig,ax=plt.subplots(figsize=(8,11)); ax.axis('off'); ax.text(0.5,0.5,'EKG Stress Analysis Report',ha='center',va='center',fontsize=24); pdf.savefig(fig); plt.close(fig)
+        for rid,met in records.items():
+            fig,ax=plt.subplots(); ax.plot(met['signal'],label='ECG Signal'); ax.scatter(met['peaks'],met['signal'][met['peaks']],color='red',label='Peaks'); ax.set_title(f'Record {rid}'); ax.legend(); pdf.savefig(fig); plt.close(fig)
+    return output
+
+# ----------------------------------------
+# 7) Dashboard Creation
+# ----------------------------------------
+def create_dashboard(initial_records, predictor=None):
+    recs = initial_records.copy()
+    pred = predictor
+
+    def regenerate_tsne():
+        return plot_tsne(recs)[0]
+
+    app = Dash(__name__, suppress_callback_exceptions=True)
+
+    app.layout = html.Div([
+        html.H1("EKG Analysis Dashboard", style={'textAlign': 'center', 'color': '#2c3e50', 'fontFamily': 'Arial'}),
+        dcc.Upload(
+            id='upload-data', multiple=True,
+            children=html.Div(['Drag & Drop or ', html.A('Select ECG .dat/.hea Files')], style={'color': '#34495e'}),
+            style={
+                'width': '100%', 'height': '60px', 'lineHeight': '60px',
+                'borderWidth': '2px', 'borderStyle': 'dashed', 'borderRadius': '10px',
+                'textAlign': 'center', 'margin': '10px 0', 'backgroundColor': '#ecf0f1'
+            }
+        ),
+        html.Div(id='upload-status', style={'margin': '10px', 'color': '#7f8c8d'}),
+        dcc.Dropdown(
+            id='record-dropdown',
+            options=[{'label': str(r), 'value': r} for r in recs],
+            value=next(iter(recs)) if recs else None,
+            clearable=False,
+            style={'margin': '10px 0', 'width': '50%', 'fontFamily': 'Arial'}
+        ),
+        dcc.Tabs(
+            id='tabs',
+            value='ecg',
+            style={'margin': '20px 0'},
+            children=[
+                dcc.Tab(label='ECG Plot', value='ecg', style={'fontFamily': 'Arial', 'color': '#2c3e50'}),
+                dcc.Tab(label='Stress Gauge', value='stress', style={'fontFamily': 'Arial', 'color': '#2c3e50'}),
+                dcc.Tab(label='t-SNE', value='tsne', style={'fontFamily': 'Arial', 'color': '#2c3e50'}),
+                dcc.Tab(label='SHAP', value='shap', style={'fontFamily': 'Arial', 'color': '#2c3e50'}),
+            ]
+        ),
+        html.Div(id='tab-content', style={'marginTop': '20px', 'padding': '20px', 'backgroundColor': '#ffffff', 'borderRadius': '5px', 'boxShadow': '0 2px 5px rgba(0,0,0,0.1)'})
+    ])
+
+    @app.callback(
+        [Output('upload-status', 'children'),
+         Output('record-dropdown', 'options'),
+         Output('record-dropdown', 'value')],
+        Input('upload-data', 'contents'),
+        State('upload-data', 'filename'),
+        prevent_initial_call=True
+    )
+    def upload_files(contents, filenames):
+        if contents is None:
+            return "No file uploaded.", [], None
+
+        for c, fname in zip(contents, filenames):
+            content_type, content_string = c.split(',')
+            decoded = base64.b64decode(content_string)
+            path = os.path.join(BASE_PATH, fname)
+            with open(path, 'wb') as f:
+                f.write(decoded)
+
+        normalize_file_names()
+        ids = validate_files()
+
+        if not ids:
+            return "No valid EKG files found.", [], None
+
+        new_records = parallel_process(ids)
+
+        recs.update(new_records)
+
+        ver = time.strftime('%Y%m%d_%H%M%S')
+        db = DatabaseManager()
+        for rid, met in new_records.items():
+            db.save_results(rid, met, ver)
+        db.close()
+
+        if pred:
+            preds = pred.predict(new_records)
+            for i, rid in enumerate(new_records):
+                recs[rid]['stress_ml'] = float(preds[i])
+
+        new_options = [{'label': str(r), 'value': r} for r in sorted(recs.keys())]
+        new_value = next(iter(recs)) if recs else None
+
+        return f"{len(filenames)} file(s) uploaded and processed.", new_options, new_value
+
+    @app.callback(
+        Output('tab-content', 'children'),
+        Input('tabs', 'value'),
+        Input('record-dropdown', 'value')
+    )
+    def render_tab(tab_value, record_id):
+        if not recs or record_id is None or record_id not in recs:
+            return html.Div([
+                html.H4("No record selected", style={'color': 'red', 'fontFamily': 'Arial'}),
+                html.P("Upload files and choose a record.", style={'color': '#7f8c8d', 'fontFamily': 'Arial'})
+            ])
+
+        m = recs[record_id]
+
+        if tab_value == 'ecg':
+            fig = px.line(
+                x=list(range(len(m['signal']))),
+                y=m['signal'],
+                title=f'ECG Signal – Record {record_id}',
+                template='plotly_white'
+            )
+            fig.add_scatter(
+                x=m['peaks'],
+                y=[m['signal'][i] for i in m['peaks']],
+                mode='markers',
+                marker={'color': 'red', 'size': 8},
+                name='Detected Peaks'
+            )
+            fig.update_layout(
+                xaxis={'showgrid': False},
+                yaxis={'showgrid': False},
+                margin={'l': 40, 'r': 20, 't': 40, 'b': 40},
+                font=dict(family="Arial", size=12, color='#2c3e50')
+            )
+
+            peaks = m['peaks']
+            fs = FS
+
+            for i in range(len(peaks) - 1):
+                p1 = peaks[i]
+                p2 = peaks[i + 1]
+                rr_interval_ms = (p2 - p1) / fs * 1000
+                mid_point = (p1 + p2) / 2
+
+                fig.add_annotation(
+                    x=mid_point / fs,
+                    y=max(m['signal'][p1], m['signal'][p2]) + 0.2,
+                    text=f"{int(rr_interval_ms)} ms",
+                    showarrow=False,
+                    font=dict(size=10, color="black"),
+                    align='center'
+                )
+
+            return dcc.Graph(figure=fig, style={'margin': '20px 0'})
+
+        elif tab_value == 'stress':
+            val = m.get('stress_threshold')
+            if val is None:
+                return html.Div([
+                    html.H4("Stress data not available", style={'color': 'red', 'fontFamily': 'Arial'}),
+                    html.P("Run the predictor on this record first.", style={'color': '#7f8c8d', 'fontFamily': 'Arial'})
+                ])
+
+            if val <= 30:
+                face, colors = '😊', ['green', 'lightgreen']
+            elif val <= 70:
+                face, colors = '😐', ['orange', 'yellow']
+            else:
+                face, colors = '😫', ['red', 'orangered']
+
+            fig = go.Figure(go.Pie(
+                values=[val, 100 - val],
+                hole=0.75,
+                sort=False,
+                marker=dict(
+                    colors=[colors[0], '#E0E0E0'],
+                    line=dict(color='white', width=2)
+                ),
+                textinfo='none', hoverinfo='none',
+                showlegend=False
+            ))
+            fig.update_layout(
+                margin={'l': 20, 'r': 20, 't': 20, 'b': 20},
+                height=300,
+                paper_bgcolor='rgba(0,0,0,0)',
+                annotations=[
+                    dict(text=f"{val}%", x=0.5, y=0.55, font_size=36, showarrow=False),
+                    dict(text=face, x=0.5, y=0.42, font_size=28, showarrow=False),
+                    dict(text="HRV", x=0.5, y=0.30, font=dict(size=16, color='gray'), showarrow=False),
+                ],
+                font=dict(family="Arial", size=12, color='#2c3e50')
+            )
+
+            rr_intervals = np.diff(m['peaks']) / FS * 1000
+            print(f"RR Intervals (ms): {rr_intervals}")  # Hata ayıklaması
+            print(f"Mean RR Interval: {np.mean(rr_intervals):.2f} ms")
+            average_bpm = 60000 / np.mean(rr_intervals) if len(rr_intervals) > 0 else 0
+            print(f"Average BPM: {average_bpm:.2f}")
+
+            table_data = [
+                {'Metric': 'SDNN', 'Value': f"{m['sdnn']:.2f} ms"},
+                {'Metric': 'RMSSD', 'Value': f"{m['rmssd']:.2f} ms"},
+                {'Metric': 'pNN50', 'Value': f"{m['pnn50']:.2f} %"},
+                {'Metric': 'LF/HF', 'Value': f"{m['lf_hf']:.2f}"},
+                {'Metric': 'Total Power', 'Value': f"{m['total_power']:.2f}"},
+                {'Metric': 'Average BPM', 'Value': f"{average_bpm:.2f}"}
+            ]
+
+            table = dash_table.DataTable(
+                columns=[{'name': i, 'id': i} for i in ['Metric', 'Value']],
+                data=table_data,
+                style_table={'overflowX': 'auto', 'margin': '20px', 'maxWidth': '100%'},
+                style_cell={
+                    'textAlign': 'left',
+                    'padding': '10px',
+                    'fontFamily': 'Arial',
+                    'border': '1px solid #ddd',
+                    'backgroundColor': '#f9f9f9'
+                },
+                style_header={
+                    'backgroundColor': '#4CAF50',
+                    'color': 'white',
+                    'fontWeight': 'bold',
+                    'textAlign': 'center'
+                },
+                style_data_conditional=[
+                    {
+                        'if': {'row_index': 'odd'},
+                        'backgroundColor': '#f2f2f2'
+                    },
+                    {
+                        'if': {'state': 'active'},
+                        'backgroundColor': '#e6f3ff',
+                        'border': '1px solid #4CAF50'
+                    }
+                ]
+            )
+
+            return html.Div([
+                dcc.Graph(figure=fig, style={'margin': '20px 0'}),
+                table
+            ], style={'padding': '20px', 'backgroundColor': '#ffffff', 'borderRadius': '5px', 'boxShadow': '0 2px 5px rgba(0,0,0,0.1)'})
+
+        elif tab_value == 'tsne':
+            fig = regenerate_tsne()
+            fig.update_layout(
+                font=dict(family="Arial", size=12, color='#2c3e50'),
+                margin={'l': 40, 'r': 20, 't': 40, 'b': 40}
+            )
+            return dcc.Graph(figure=fig, style={'margin': '20px 0'})
+
+        elif tab_value == 'shap':
+            if not pred:
+                return html.Div([
+                    html.H4("SHAP not available", style={'color': 'red', 'fontFamily': 'Arial'}),
+                    html.P("Train model to view SHAP results.", style={'color': '#7f8c8d', 'fontFamily': 'Arial'})
+                ])
+            imgs = pred.shap_images(recs)
+            return html.Div([
+                html.Img(
+                    src=f'/assets/{os.path.basename(p)}',
+                    style={'height': '200px', 'margin': '10px', 'borderRadius': '5px', 'boxShadow': '0 2px 5px rgba(0,0,0,0.1)'}
+                ) for p in imgs
+            ], style={'display': 'flex', 'flexWrap': 'wrap', 'justifyContent': 'center', 'margin': '20px 0'})
+
+        return html.Div("Select a tab to view analysis.", style={'color': '#7f8c8d', 'fontFamily': 'Arial', 'textAlign': 'center', 'margin': '20px'})
+
+    return app
+
+# ----------------------------------------
+# 8) Main Execution
+# ----------------------------------------
+def cli_main():
+    normalize_file_names()
+    ids = validate_files()
+    recs = parallel_process(ids) if ids else {}
+    pred = None
+    if recs:
+        ver = time.strftime('%Y%m%d_%H%M%S')
+        db = DatabaseManager()
+        db.save_session(ver)
+        for rid, met in recs.items():
+            db.save_results(rid, met, ver)
+        db.close()
+        pred = StressPredictor()
+        pred.train(recs)
+        preds = pred.predict(recs)
+        for i, rid in enumerate(recs):
+            recs[rid]['stress_ml'] = float(preds[i])
+    app = create_dashboard(recs, pred)
+    public_url = None
+    if NGROK_TOKEN:
+        try:
+            ngrok.set_auth_token(NGROK_TOKEN)
+            tunnel = ngrok.connect(PORT)
+            public_url = tunnel.public_url
+            logger.info(f"Ngrok tunnel established at {public_url}")
+        except Exception as e:
+            logger.warning(f"Ngrok error: {e}")
+    print(f"Starting EKG Analysis Dashboard... Local URL: http://localhost:{PORT}" + (f" Public URL: {public_url}" if public_url else ""))
+    app.run(port=PORT, debug=False)
+
+if __name__ == '__main__':
+    cli_main()
