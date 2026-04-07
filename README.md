@@ -78,7 +78,13 @@ project/
 ```bash
 pip install -r requirements.txt
 ```
+## Explainability
+The stress prediction layer includes SHAP-based explainability.
 
+For each analyzed ECG segment, the app:
+- predicts stress / non-stress
+- visualizes top feature contributions
+- provides a short human-readable explanation of why the model reached that prediction
 ---
 
 ## ▶️ Run the App
