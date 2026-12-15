@@ -20,6 +20,12 @@ From a Colab ECG analysis notebook to a working, privacy-first mobile app that e
 
 ---
 
+## 0. Background: graduation project
+
+This work began as my B.Sc. graduation project, **"EKG Verileri ile Stres Analizi"** (Stress Analysis with ECG Data), Department of Electrical & Electronics Engineering, Faculty of Technology, Sakarya University of Applied Sciences, June 2025. Supervisor: Asst. Prof. Muhammed Ali Pala.
+
+The thesis covered HRV theory, a literature review, the Python analysis pipeline below, and a real-time hardware design: ECG electrodes (RA/LA/LL) → TI **ADS1292** analog front end (24-bit ADC) → **ESP32** over SPI → serial/USB → Python + Dash dashboard computing HRV and a stress score live. Its future-work section proposed a mobile app with colour-coded results, history comparison and wireless wearables. PulseLens is that app.
+
 ## 1. Where it started: `ecghrv` (Colab)
 
 A Python pipeline on PTB-XL ECG records:
@@ -93,5 +99,7 @@ cd ml && DATA_DIR=../data python load.py && python windows.py && python train.py
 ---
 
 ### Türkçe özet
+
+Proje, Sakarya Uygulamalı Bilimler Üniversitesi Elektrik-Elektronik Mühendisliği bitirme çalışmam "EKG Verileri ile Stres Analizi" (Haziran 2025, danışman Dr. Öğr. Üyesi Muhammed Ali Pala) olarak başladı. Tezin gelecek çalışmalar bölümünde önerilen mobil uygulama, PulseLens olarak hayata geçti.
 
 PTB-XL üzerinde çalışan bir Colab EKG/HRV analizinden başlayıp, akıllı saat verisinden stres tahmini yapan, verileri cihazda şifreli tutan bir mobil uygulamaya (PulseLens) dönüşen proje. Orijinal kural tabanlı skor, 55 kişinin gerçek bilek verisinde şans düzeyinde kaldı (AUC 0,50). Kişisel nabız tabanına dayalı model AUC 0,77'ye ulaştı. Uygulama Android, iOS ve web'de çalışıyor; Apple Watch ve Galaxy Watch EKG'sini okuyor; KVKK'ya uygun açık rıza ve şifreli saklama içeriyor.
