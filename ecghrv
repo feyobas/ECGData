@@ -321,16 +321,17 @@ def process_record(rid):
     try:
         rec=wfdb.rdrecord(os.path.join(BASE_PATH,f"{rid:05d}_lr"))
         sig=rec.p_signal[:,0]
+        fs=float(rec.fs or FS)  # use the record's real sampling rate (PTB-XL *_lr = 100 Hz), not a fixed value
     except Exception as e:
         logger.error(f"Failed loading record {rid}: {e}"); return None
-    proc=SignalProcessor(FS,ORDER)
+    proc=SignalProcessor(fs,ORDER)
     filt=proc.filter_signal(sig)
     peaks=proc.find_peaks(filt)
-    analyzer=HRVAnalyzer(FS)
+    analyzer=HRVAnalyzer(fs)
     metrics=analyzer.calculate_metrics(peaks)
     if metrics is None: return None
     metrics['stress_threshold']=calculate_stress_threshold(metrics)
-    metrics['signal']=filt; metrics['peaks']=peaks
+    metrics['signal']=filt; metrics['peaks']=peaks; metrics['fs']=fs
     return rid,metrics
 
 def parallel_process(ids):
@@ -489,7 +490,7 @@ def create_dashboard(initial_records, predictor=None):
             )
 
             peaks = m['peaks']
-            fs = FS
+            fs = m.get('fs', FS)
 
             for i in range(len(peaks) - 1):
                 p1 = peaks[i]
@@ -546,7 +547,7 @@ def create_dashboard(initial_records, predictor=None):
                 font=dict(family="Arial", size=12, color='#2c3e50')
             )
 
-            rr_intervals = np.diff(m['peaks']) / FS * 1000
+            rr_intervals = np.diff(m['peaks']) / m.get('fs', FS) * 1000
             print(f"RR Intervals (ms): {rr_intervals}")  # Hata ayıklaması
             print(f"Mean RR Interval: {np.mean(rr_intervals):.2f} ms")
             average_bpm = 60000 / np.mean(rr_intervals) if len(rr_intervals) > 0 else 0
